@@ -5,20 +5,20 @@ description: Generate a video via the Nxtpath gateway using the Seedance video m
 
 # Nxtpath Seedance video
 
-Call the Nxtpath gateway's Seedance video API (ark task line) with a platform key (default model `doubao/seedance-2.5`) and save the result as a local mp4.
+Call the Nxtpath gateway's Seedance video API (ark task line) with a platform key (default model `doubao/seedance-2.6`) and save the result as a local mp4.
 
 ## Usage
 
 Generate a video:
 
 ```bash
-python scripts/nxtpath_seedance_video.py "A red bicycle rolling down a quiet street" --resolution 480p --duration 4 -o out.mp4
+python scripts/nxtpath_seedance_video.py "A red bicycle rolling down a quiet street" --duration 4 -o out.mp4
 ```
 
 Generate with a local reference image and a local reference video (the image is inlined; the video is uploaded to Nxtpath temporary storage and the request carries the https URL):
 
 ```bash
-python scripts/nxtpath_seedance_video.py "the subject slowly turns toward the camera" --ref-image frame.jpg --ref-video clip.mp4 --resolution 480p --duration 4 -o out.mp4
+python scripts/nxtpath_seedance_video.py "the subject slowly turns toward the camera" --ref-image frame.jpg --ref-video clip.mp4 --duration 4 -o out.mp4
 ```
 
 Print the final request body without submitting (`--dry-run`):
@@ -40,22 +40,35 @@ Video generation takes several minutes and the default `--timeout` is 900 second
 | `prompt` (required) | What to generate, or how to animate the reference image / video |
 | `--ref-image PATH_OR_URL` | Repeatable. Local file path, public `http(s)` URL, or an explicit `data:` image URL. A local file is sniffed (jpeg/png/webp/gif) and inlined as `data:<mime>;base64`. A public URL passes through. Same price as text-to-video |
 | `--ref-video PATH_OR_URL` | Repeatable. Local `.mp4` / `.mov` file, or a public `http(s)` URL. A local file is uploaded to Nxtpath temporary storage and the signed https URL is sent as `video_url`. A public URL passes through. Inline `data:` video is rejected. Different billing tier than text/image |
-| `--resolution` | Default `480p`. seedance-2.0 (including mini): `480p` / `720p` only (no `1080p`). seedance-2.5: `480p` / `720p` / `1080p`. Out of range is rejected locally before spend |
-| `--duration` | Integer seconds. Omit for the gateway default. seedance-2.0 (including mini): 4–15 (no 1–3s). seedance-2.5: 4–30, or `-1` (smart duration); with `--ref-video` only `-1` (the default there). Out of range is rejected locally before spend |
+| `--resolution` | Default is the lowest the model sells: `720p` on 2.6, `480p` on 2.5 and 2.0. See the model table below. Out of range is rejected locally before spend |
+| `--duration` | Integer seconds, or `-1` (smart duration, 2.5 and 2.6 only). Omit for the gateway default; with `--ref-video` on 2.5 and 2.6 the default is `-1`. See the model table below. Out of range is rejected locally before spend |
 | `--ratio` | Optional string, e.g. `16:9`. Passed through; omit for the upstream default |
-| `--seed` | Optional int. seedance-2.5 only; mapped to `parameters.seed`. Rejected locally on non-2.5 models |
-| `--generate-audio` | Optional bool (`true`/`false`). seedance-2.5 only; mapped to `parameters.generate_audio`. Rejected locally on non-2.5 models |
-| `--return-last-frame` | Optional bool (`true`/`false`). seedance-2.5 only; mapped to `parameters.return_last_frame`. Rejected locally on non-2.5 models |
-| `--model` | Default `doubao/seedance-2.5`; override via `--model` or the `NXTPATH_SEEDANCE_MODEL` env var. Also listed: `doubao/seedance-2.0`, `doubao/seedance-2.0-mini`. On `404 MODEL_NOT_AVAILABLE` the script swaps the `doubao/` ↔ `seedance/` prefix once and retries |
+| `--seed` | Optional int. 2.5 and 2.6 only; mapped to `parameters.seed` |
+| `--generate-audio` | Optional bool (`true`/`false`). 2.5 and 2.6 only; mapped to `parameters.generate_audio` |
+| `--return-last-frame` | Optional bool (`true`/`false`). 2.5 and 2.6 only; mapped to `parameters.return_last_frame`. The gateway accepts it but returns only the video, so the frame never reaches you; take it from the end of the saved mp4 instead |
+| `--model` | Default `doubao/seedance-2.6`; override via `--model` or the `NXTPATH_SEEDANCE_MODEL` env var. On `404 MODEL_NOT_AVAILABLE` the script swaps the `doubao/` ↔ `seedance/` prefix once and retries |
 | `-o` / `--output` | Output file path; default `nxtpath-seedance-<timestamp>.mp4` |
 | `--timeout` | Default 900 seconds (covers submit + poll + download; video generation is slow; be patient) |
 | `--dry-run` | Print the final request-body JSON and exit without uploading or submitting (no spend). A local video is shown as `<oss-upload:filename>`; a local image as `<inline-image:filename,N bytes>` |
 
-`doubao/seedance-2.0-mini` exists and is bucketed with the 2.0 duration/resolution family (the `"2.5"` substring check does not match). Exact mini bounds are whatever the gateway enforces — this skill does not invent numbers.
+### Models
 
-**seedance-2.5 with `--ref-video` requires `--duration -1` (smart duration).** If `--duration` is omitted the script sends `-1`; any other value is rejected locally before spend. (2026-10-10 production: 2.5 + reference video failed with a fixed duration and succeeded with `-1`.) seedance-2.0 is unaffected. Local media handling is the same on every model: images are inlined, videos are uploaded to temporary storage.
+| Model | Resolution | Duration | Seed, audio, last frame, smart duration |
+| --- | --- | --- | --- |
+| `doubao/seedance-2.6` (default) | `720p` / `1080p` / `4k` (no `480p`) | 4–30 | Yes |
+| `doubao/seedance-2.5` | `480p` / `720p` / `1080p` | 4–30 | Yes |
+| `doubao/seedance-2.0`, `doubao/seedance-2.0-mini` | `480p` / `720p` | 4–15 | No |
 
-V2 parameters (`--seed`, `--generate-audio`, `--return-last-frame`) are seedance-2.5 only (router #2203). `omni_reference_task_type` is not exposed yet (reference-task semantics unverified).
+Cost grows with resolution and duration. For the cheapest draft use `--model doubao/seedance-2.5`, which runs at `480p`; 2.6 starts at `720p`, about twice the tokens for the same length (4 seconds at `720p` is 87,300 tokens). A reference video adds its own length to the bill: 4 seconds out with a 5-second clip in is about 195,000 tokens. A generation that is not in this table is not checked locally; the gateway decides.
+
+**Reference video and duration (2.5 and 2.6).** The upstream reads the prompt to decide what kind of job it is:
+
+- Editing the clip ("make it dusk, keep everything else"): the output follows the input clip, so only `--duration -1` works and `--ratio` must be left out. This is why `-1` is the default with `--ref-video`.
+- Using the clip as a reference for a new shot: a fixed `--duration` also works. Say in the prompt that the video is a reference.
+
+If a fixed duration fails with "identified your task as video editing", drop `--duration` and `--ratio` and run it again. The clip needs at least 407,696 pixels per frame, so 848×480 is just too small; 864×496 and 1280×720 are fine.
+
+`omni_reference_task_type` is not exposed yet. Local media handling is the same on every model: images are inlined, videos are uploaded to temporary storage.
 
 ## Gateway & credentials
 

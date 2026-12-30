@@ -48,7 +48,7 @@ import uuid
 from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "https://api.nxtpath.ai"
-DEFAULT_MODEL = "doubao/seedance-2.5"
+DEFAULT_MODEL = "doubao/seedance-2.6"
 # Production signer. Deploy prints SIGNER_URL=; keep this value in sync with minimax.
 DEFAULT_UPLOAD_SIGNER_URL = "https://nxtpathd-signer-cjtxrmbgtv.cn-hangzhou.fcapp.run"
 # Video generation is slow; timeout covers submit + poll + download.
@@ -61,11 +61,24 @@ MAX_VIDEO_BYTES = 50 * 1024 * 1024
 INLINE_ENCODED_BUDGET = 9 * 1024 * 1024
 DOWNLOAD_ATTEMPTS = 4
 
-RESOLUTION_20 = ("480p", "720p")
-RESOLUTION_25 = ("480p", "720p", "1080p")
-DURATION_20 = (4, 15)
-DURATION_25 = (4, 30)
 SMART_DURATION = -1
+# What each generation sells. The first resolution is the default (the cheapest).
+# "extended" = smart duration, seed, generate_audio and return_last_frame.
+# A generation missing here is not checked locally: the gateway decides.
+FAMILIES = {
+    "2.0": {"resolutions": ("480p", "720p"), "duration": (4, 15), "extended": False},
+    "2.5": {
+        "resolutions": ("480p", "720p", "1080p"),
+        "duration": (4, 30),
+        "extended": True,
+    },
+    "2.6": {
+        "resolutions": ("720p", "1080p", "4k"),
+        "duration": (4, 30),
+        "extended": True,
+    },
+}
+FALLBACK_RESOLUTION = "720p"
 
 # Dual-domain: existing configs on the legacy domain nadoutong.org must still be recognized as our gateway.
 OWN_DOMAINS = ("nxtpath.ai", "nadoutong.org")
@@ -952,67 +965,75 @@ def _download_with_retry(url, api_key, timeout, started, task_id):
     )
 
 
-def _is_seedance_25(model):
-    return "2.5" in (model or "").lower()
+def _generation(model):
+    match = re.search(r"seedance-(\d+\.\d+)", (model or "").lower())
+    return match.group(1) if match else None
+
+
+def _family(model):
+    """Rules for this model, or None when the generation is not known here."""
+    return FAMILIES.get(_generation(model))
 
 
 def _family_label(model):
     name = (model or "").lower()
-    label = "seedance-2.5" if "2.5" in name else "seedance-2.0"
+    generation = _generation(model)
+    label = "seedance-" + generation if generation else name
     if "mini" in name:
         label += "-mini"
     return label
 
 
-def _video_ref_duration(model, duration, ref_videos):
-    """seedance-2.5 with a reference video only runs with smart duration (-1).
+def _resolution_or_default(model, resolution):
+    if resolution:
+        return resolution.strip().lower()
+    family = _family(model)
+    return family["resolutions"][0] if family else FALLBACK_RESOLUTION
 
-    2026-10-10 production: 2.5 + reference video ended in Failure with a fixed
-    duration and succeeded with -1; other models are untouched.
+
+def _video_ref_duration(model, duration, ref_videos):
+    """With a reference video and no --duration, ask for smart duration (-1).
+
+    The upstream reads the prompt and may treat the job as video editing, which
+    only accepts -1 because the output follows the input clip. A plain
+    reference job also accepts a fixed duration, so an explicit one is kept.
     """
-    if not ref_videos or not _is_seedance_25(model):
-        return duration
-    if duration is None:
+    family = _family(model)
+    if duration is None and ref_videos and family and family["extended"]:
         return SMART_DURATION
-    if duration != SMART_DURATION:
-        sys.exit(
-            "error: {} with --ref-video requires --duration -1 (smart duration); "
-            "got {}".format(_family_label(model), duration)
-        )
     return duration
 
 
 def _validate_duration(model, duration):
-    if duration is None:
+    family = _family(model)
+    if duration is None or family is None:
         return
-    if _is_seedance_25(model):
-        lo, hi = DURATION_25
-        if duration == SMART_DURATION:
-            return
-        if not (lo <= duration <= hi):
-            sys.exit(
-                "error: --duration {} is out of range for {} "
-                "(must be {}–{}, or -1 for smart duration)".format(
-                    duration, _family_label(model), lo, hi
-                )
-            )
-        return
-    lo, hi = DURATION_20
     if duration == SMART_DURATION:
+        if family["extended"]:
+            return
         sys.exit(
-            "error: --duration -1 (smart duration) is only valid for seedance-2.5"
+            "error: --duration -1 (smart duration) is not supported for {}".format(
+                _family_label(model)
+            )
         )
+    lo, hi = family["duration"]
     if not (lo <= duration <= hi):
         sys.exit(
-            "error: --duration {} is out of range for {} "
-            "(must be {}–{}; no 1–3s)".format(
-                duration, _family_label(model), lo, hi
+            "error: --duration {} is out of range for {} (must be {}–{}{})".format(
+                duration,
+                _family_label(model),
+                lo,
+                hi,
+                ", or -1 for smart duration" if family["extended"] else "; no 1–3s",
             )
         )
 
 
 def _validate_resolution(model, resolution):
-    allowed = RESOLUTION_25 if _is_seedance_25(model) else RESOLUTION_20
+    family = _family(model)
+    if family is None:
+        return
+    allowed = family["resolutions"]
     if resolution not in allowed:
         sys.exit(
             "error: --resolution {} is not supported for {} (must be {})".format(
@@ -1033,7 +1054,8 @@ def _parse_bool(value):
 def _reject_v2_params(model, seed, generate_audio, return_last_frame):
     if seed is None and generate_audio is None and return_last_frame is None:
         return
-    if _is_seedance_25(model):
+    family = _family(model)
+    if family is None or family["extended"]:
         return
     names = []
     if seed is not None:
@@ -1043,7 +1065,7 @@ def _reject_v2_params(model, seed, generate_audio, return_last_frame):
     if return_last_frame is not None:
         names.append("--return-last-frame")
     sys.exit(
-        "error: {} only valid for seedance-2.5 (got {})".format(
+        "error: {} not supported for {}".format(
             ", ".join(names), _family_label(model)
         )
     )
@@ -1202,14 +1224,14 @@ def main():
     )
     parser.add_argument(
         "--resolution",
-        default="480p",
-        help="480p/720p (2.0); 480p/720p/1080p (2.5) (default: %(default)s)",
+        default=None,
+        help="720p/1080p/4k (2.6); 480p/720p/1080p (2.5); 480p/720p (2.0) (default: the lowest the model sells)",
     )
     parser.add_argument(
         "--duration",
         type=int,
         default=None,
-        help="seconds; 2.0: 4–15; 2.5: 4–30 or -1 (smart), and only -1 with --ref-video; omit for the gateway default",
+        help="seconds; 2.5/2.6: 4–30 or -1 (smart, the default with --ref-video); 2.0: 4–15; omit for the gateway default",
     )
     parser.add_argument(
         "--ratio",
@@ -1225,21 +1247,21 @@ def main():
         "--seed",
         type=int,
         default=None,
-        help="seedance-2.5 only; mapped to parameters.seed",
+        help="seedance-2.5/2.6 only; mapped to parameters.seed",
     )
     parser.add_argument(
         "--generate-audio",
         type=_parse_bool,
         default=None,
         metavar="BOOL",
-        help="seedance-2.5 only; mapped to parameters.generate_audio (true/false)",
+        help="seedance-2.5/2.6 only; mapped to parameters.generate_audio (true/false)",
     )
     parser.add_argument(
         "--return-last-frame",
         type=_parse_bool,
         default=None,
         metavar="BOOL",
-        help="seedance-2.5 only; mapped to parameters.return_last_frame (true/false)",
+        help="seedance-2.5/2.6 only; mapped to parameters.return_last_frame (true/false); the gateway returns only the video",
     )
     parser.add_argument("-o", "--output", help="output mp4 path (default: auto-named in cwd)")
     parser.add_argument(
@@ -1258,6 +1280,7 @@ def main():
     if args.timeout <= 0:
         sys.exit("error: --timeout must be positive (got {})".format(args.timeout))
 
+    args.resolution = _resolution_or_default(args.model, args.resolution)
     args.duration = _video_ref_duration(args.model, args.duration, args.ref_video)
     _validate_duration(args.model, args.duration)
     _validate_resolution(args.model, args.resolution)
